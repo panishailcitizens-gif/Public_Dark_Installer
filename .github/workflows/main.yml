@@ -9,45 +9,106 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
+
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Set up JDK 11
-        uses: actions/setup-java@v3
-        with:
-          java-version: '11'
-          distribution: 'temurin'
-
-      - name: Extract project.zip
+      - name: Extract project.zip & locate project root
+        id: locate
         run: |
           rm -rf extracted_project
           mkdir -p extracted_project
           7z x project.zip -oextracted_project -y
 
-      - name: Auto-fix corrupted PNG signatures
+          # ZIP-এর ভেতরে আসল প্রজেক্ট ফোল্ডার (build.gradle যেখানে আছে) খুঁজে বের করা
+          if [ -f "extracted_project/gradlew" ] || [ -f "extracted_project/build.gradle" ] || [ -f "extracted_project/build.gradle.kts" ]; then
+            PROJECT_DIR="extracted_project"
+          else
+            FOUND=$(find extracted_project -maxdepth 3 \( -name "gradlew" -o -name "build.gradle" -o -name "build.gradle.kts" \) | head -n 1)
+            if [ -z "$FOUND" ]; then
+              echo "ERROR: No Android project found inside project.zip!"
+              exit 1
+            fi
+            PROJECT_DIR=$(dirname "$FOUND")
+          fi
+
+          echo "Detected Project Root: $PROJECT_DIR"
+          echo "project_dir=$PROJECT_DIR" >> $GITHUB_OUTPUT
+
+      - name: Detect required Java version
+        id: java_ver
         run: |
-          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick
-          find extracted_project -type f -name "*.png" | while read -r img; do
-            if ! file "$img" | grep -q "PNG image data"; then
-              convert "$img" "PNG32:${img}.tmp" && mv "${img}.tmp" "$img"
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          JAVA_VER="11"
+          WRAPPER="$PROJECT_DIR/gradle/wrapper/gradle-wrapper.properties"
+
+          if [ -f "$WRAPPER" ]; then
+            if grep -qE "gradle-(7\.[3-9]|8\.|9\.)" "$WRAPPER"; then
+              JAVA_VER="17"
+            fi
+          fi
+
+          echo "Auto-selected Java version: $JAVA_VER"
+          echo "version=$JAVA_VER" >> $GITHUB_OUTPUT
+
+      - name: Set up JDK ${{ steps.java_ver.outputs.version }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: '${{ steps.java_ver.outputs.version }}'
+          distribution: 'temurin'
+
+      - name: Auto-fix corrupted/fake PNG signatures
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq imagemagick file
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+
+          find "$PROJECT_DIR" -type f -iname "*.png" | while read -r img; do
+            if ! file "$img" | grep -qi "PNG image data"; then
+              echo "Fixing invalid PNG: $img"
+              convert "$img" "PNG32:${img}.tmp" && mv "${img}.tmp" "$img" || true
             fi
           done
 
-      - name: Grant execute permission
+      - name: Apply Smart Gradle Properties (AndroidX, Jetifier & RAM)
         run: |
-          cd extracted_project
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          PROPS="$PROJECT_DIR/gradle.properties"
+          touch "$PROPS"
+
+          grep -q "android.useAndroidX" "$PROPS" || echo "android.useAndroidX=true" >> "$PROPS"
+          grep -q "android.enableJetifier" "$PROPS" || echo "android.enableJetifier=true" >> "$PROPS"
+          grep -q "org.gradle.jvmargs" "$PROPS" || echo "org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8" >> "$PROPS"
+          grep -q "android.nonTransitiveRClass" "$PROPS" || echo "android.nonTransitiveRClass=false" >> "$PROPS"
+
+      - name: Grant execute permission for gradlew
+        run: |
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          cd "$PROJECT_DIR"
           chmod +x gradlew || true
 
       - name: Build Release AAB & Debug APK
         run: |
-          cd extracted_project
-          ./gradlew bundleRelease assembleDebug --no-daemon -x lint
+          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
+          cd "$PROJECT_DIR"
+
+          if [ -f "./gradlew" ]; then
+            GRADLE_CMD="./gradlew"
+          else
+            GRADLE_CMD="gradle"
+          fi
+
+          # প্রথমে Release AAB ও Debug APK বানানোর চেষ্টা করবে (Lint বাদ দিয়ে)
+          $GRADLE_CMD bundleRelease assembleDebug --no-daemon -x lint || {
+            echo "Release build failed, attempting Debug AAB fallback..."
+            $GRADLE_CMD bundleDebug assembleDebug --no-daemon -x lint
+          }
 
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
           name: Built_App_Release
           path: |
-            extracted_project/app/build/outputs/bundle/release/*.aab
-            extracted_project/app/build/outputs/apk/debug/*.apk
+            ${{ steps.locate.outputs.project_dir }}/**/build/outputs/bundle/**/*.aab
+            ${{ steps.locate.outputs.project_dir }}/**/build/outputs/apk/**/*.apk
