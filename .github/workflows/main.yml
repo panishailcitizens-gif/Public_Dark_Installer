@@ -1,10 +1,16 @@
-name: Build Android AAB/APK from ZIP
+name: Build Android AAB/APK (Multi-Job)
 
 on:
-  push:
-    paths:
-      - 'project.zip'
   workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Path to the uploaded project zip file'
+        required: true
+        type: string
+      job_id:
+        description: 'Unique Job ID for this build'
+        required: true
+        type: string
 
 jobs:
   build:
@@ -14,26 +20,28 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Extract project.zip & locate project root
+      - name: Extract project zip & locate project root
         id: locate
         run: |
-          rm -rf extracted_project
-          mkdir -p extracted_project
-          7z x project.zip -oextracted_project -y
+          ZIP_FILE="${{ inputs.zip_path }}"
+          JOB_ID="${{ inputs.job_id }}"
+          WORK_DIR="work_${JOB_ID}"
 
-          # ZIP-এর ভেতরে আসল প্রজেক্ট ফোল্ডার (build.gradle যেখানে আছে) খুঁজে বের করা
-          if [ -f "extracted_project/gradlew" ] || [ -f "extracted_project/build.gradle" ] || [ -f "extracted_project/build.gradle.kts" ]; then
-            PROJECT_DIR="extracted_project"
+          rm -rf "$WORK_DIR"
+          mkdir -p "$WORK_DIR"
+          7z x "$ZIP_FILE" -o"$WORK_DIR" -y
+
+          if [ -f "$WORK_DIR/gradlew" ] || [ -f "$WORK_DIR/build.gradle" ] || [ -f "$WORK_DIR/build.gradle.kts" ]; then
+            PROJECT_DIR="$WORK_DIR"
           else
-            FOUND=$(find extracted_project -maxdepth 3 \( -name "gradlew" -o -name "build.gradle" -o -name "build.gradle.kts" \) | head -n 1)
+            FOUND=$(find "$WORK_DIR" -maxdepth 3 \( -name "gradlew" -o -name "build.gradle" -o -name "build.gradle.kts" \) | head -n 1)
             if [ -z "$FOUND" ]; then
-              echo "ERROR: No Android project found inside project.zip!"
+              echo "ERROR: No Android project found inside $ZIP_FILE!"
               exit 1
             fi
             PROJECT_DIR=$(dirname "$FOUND")
           fi
 
-          echo "Detected Project Root: $PROJECT_DIR"
           echo "project_dir=$PROJECT_DIR" >> $GITHUB_OUTPUT
 
       - name: Detect required Java version
@@ -49,7 +57,6 @@ jobs:
             fi
           fi
 
-          echo "Auto-selected Java version: $JAVA_VER"
           echo "version=$JAVA_VER" >> $GITHUB_OUTPUT
 
       - name: Set up JDK ${{ steps.java_ver.outputs.version }}
@@ -66,12 +73,11 @@ jobs:
 
           find "$PROJECT_DIR" -type f -iname "*.png" | while read -r img; do
             if ! file "$img" | grep -qi "PNG image data"; then
-              echo "Fixing invalid PNG: $img"
               convert "$img" "PNG32:${img}.tmp" && mv "${img}.tmp" "$img" || true
             fi
           done
 
-      - name: Apply Smart Gradle Properties (AndroidX, Jetifier & RAM)
+      - name: Apply Smart Gradle Properties
         run: |
           PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
           PROPS="$PROJECT_DIR/gradle.properties"
@@ -82,16 +88,11 @@ jobs:
           grep -q "org.gradle.jvmargs" "$PROPS" || echo "org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8" >> "$PROPS"
           grep -q "android.nonTransitiveRClass" "$PROPS" || echo "android.nonTransitiveRClass=false" >> "$PROPS"
 
-      - name: Grant execute permission for gradlew
-        run: |
-          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
-          cd "$PROJECT_DIR"
-          chmod +x gradlew || true
-
       - name: Build Release AAB & Debug APK
         run: |
           PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
           cd "$PROJECT_DIR"
+          chmod +x gradlew || true
 
           if [ -f "./gradlew" ]; then
             GRADLE_CMD="./gradlew"
@@ -99,7 +100,6 @@ jobs:
             GRADLE_CMD="gradle"
           fi
 
-          # প্রথমে Release AAB ও Debug APK বানানোর চেষ্টা করবে (Lint বাদ দিয়ে)
           $GRADLE_CMD bundleRelease assembleDebug --no-daemon -x lint || {
             echo "Release build failed, attempting Debug AAB fallback..."
             $GRADLE_CMD bundleDebug assembleDebug --no-daemon -x lint
@@ -108,7 +108,7 @@ jobs:
       - name: Upload Build Artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: Built_App_Release
+          name: Built_${{ inputs.job_id }}
           path: |
             ${{ steps.locate.outputs.project_dir }}/**/build/outputs/bundle/**/*.aab
             ${{ steps.locate.outputs.project_dir }}/**/build/outputs/apk/**/*.apk
