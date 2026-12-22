@@ -15,7 +15,6 @@ on:
 jobs:
   build:
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -26,162 +25,35 @@ jobs:
           WORK_DIR="work_${{ inputs.job_id }}"
           rm -rf "$WORK_DIR" && mkdir -p "$WORK_DIR"
           7z x "${{ inputs.zip_path }}" -o"$WORK_DIR" -y
-
-          if [ -f "$WORK_DIR/gradlew" ] || [ -f "$WORK_DIR/build.gradle" ] || [ -f "$WORK_DIR/build.gradle.kts" ]; then
-            PROJECT_DIR="$WORK_DIR"
-          else
-            FOUND=$(find "$WORK_DIR" -maxdepth 3 \( -name "gradlew" -o -name "build.gradle" -o -name "build.gradle.kts" \) | head -n 1)
-            if [ -z "$FOUND" ]; then
-              echo "ERROR: No Android project found inside zip!"
-              exit 1
-            fi
-            PROJECT_DIR=$(dirname "$FOUND")
-          fi
-
-          echo "Detected Project Root: $PROJECT_DIR"
+          if [ -f "$WORK_DIR/gradlew" ] || [ -f "$WORK_DIR/build.gradle" ]; then PROJECT_DIR="$WORK_DIR"; else PROJECT_DIR=$(dirname $(find "$WORK_DIR" -maxdepth 3 \( -name "gradlew" -o -name "build.gradle" \) | head -n 1)); fi
           echo "project_dir=$PROJECT_DIR" >> $GITHUB_OUTPUT
 
-      - name: Install JDK 11
-        id: jdk11
-        uses: actions/setup-java@v4
-        with:
-          java-version: '11'
-          distribution: 'temurin'
-
-      - name: Install JDK 17
-        id: jdk17
+      - name: Set up JDK 17
         uses: actions/setup-java@v4
         with:
           java-version: '17'
           distribution: 'temurin'
 
-      - name: Install ImageMagick for auto-fixing images
+      - name: Auto-fix PNG files
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y -qq imagemagick file
-
-      - name: Single-Run Self-Healing Build Engine
-        env:
-          JAVA_11_HOME: ${{ steps.jdk11.outputs.path }}
-          JAVA_17_HOME: ${{ steps.jdk17.outputs.path }}
-        run: |
-          PROJECT_DIR="${{ steps.locate.outputs.project_dir }}"
-          cd "$PROJECT_DIR"
-          chmod +x gradlew || true
-
-          if [ -f "./gradlew" ]; then
-            GRADLE_CMD="./gradlew"
-          else
-            GRADLE_CMD="gradle"
-          fi
-
-          # শুরুতে Java 11 সেট করি (পুরোনো প্রজেক্টের জন্য নিরাপদ)
-          export JAVA_HOME="$JAVA_11_HOME"
-          export PATH="$JAVA_HOME/bin:$PATH"
-          CURRENT_JAVA="11"
-
-          PNG_FIXED=0
-          PROPS_FIXED=0
-          TASK="bundleRelease assembleDebug"
-
-          fix_pngs() {
-            echo ">> [AUTO-FIX] Converting invalid PNG images..."
-            find . -type f -iname "*.png" | while read -r img; do
-              if ! file "$img" | grep -qi "PNG image data"; then
-                echo "   Fixing: $img"
-                convert "$img" "PNG32:${img}.tmp" && mv "${img}.tmp" "$img" || true
-              fi
-            done
-            PNG_FIXED=1
-          }
-
-          fix_props() {
-            echo ">> [AUTO-FIX] Optimizing gradle.properties (AndroidX, Jetifier, RAM)..."
-            touch gradle.properties
-            grep -q "android.useAndroidX" gradle.properties || echo "android.useAndroidX=true" >> gradle.properties
-            grep -q "android.enableJetifier" gradle.properties || echo "android.enableJetifier=true" >> gradle.properties
-            grep -q "org.gradle.jvmargs" gradle.properties || echo "org.gradle.jvmargs=-Xmx4096m -Dfile.encoding=UTF-8" >> gradle.properties
-            grep -q "android.nonTransitiveRClass" gradle.properties || echo "android.nonTransitiveRClass=false" >> gradle.properties
-            PROPS_FIXED=1
-          }
-
-          switch_java() {
-            if [ "$CURRENT_JAVA" = "11" ]; then
-              echo ">> [AUTO-FIX] Switching JDK from 11 to 17..."
-              export JAVA_HOME="$JAVA_17_HOME"
-              CURRENT_JAVA="17"
-            else
-              echo ">> [AUTO-FIX] Switching JDK from 17 to 11..."
-              export JAVA_HOME="$JAVA_11_HOME"
-              CURRENT_JAVA="11"
-            fi
-            export PATH="$JAVA_HOME/bin:$PATH"
-          }
-
-          BUILD_SUCCESS=0
-
-          for ATTEMPT in 1 2 3 4; do
-            echo ""
-            echo "=========================================="
-            echo "  ATTEMPT $ATTEMPT/4 | JDK $CURRENT_JAVA | TASK: $TASK"
-            echo "=========================================="
-
-            set +e
-            $GRADLE_CMD $TASK --no-daemon -x lint > build.log 2>&1
-            STATUS=$?
-            set -e
-
-            if [ $STATUS -eq 0 ]; then
-              echo ">> [SUCCESS] Build succeeded on Attempt $ATTEMPT!"
-              BUILD_SUCCESS=1
-              break
-            fi
-
-            echo ">> [FAILED] Attempt $ATTEMPT failed! Analyzing build.log..."
-            APPLIED_FIX=0
-
-            if [ $PNG_FIXED -eq 0 ] && grep -qiE "PNG signature|failed to compile|AAPT: error" build.log; then
-              fix_pngs
-              APPLIED_FIX=1
-            fi
-
-            if [ $PROPS_FIXED -eq 0 ] && grep -qiE "android\.support\.|useAndroidX|enableJetifier|OutOfMemoryError|Java heap space" build.log; then
-              fix_props
-              APPLIED_FIX=1
-            fi
-
-            if grep -qiE "class file version 61\.0|requires Java 17|major version 61|major version 55|Unsupported class file|Unsupported Java" build.log; then
-              switch_java
-              APPLIED_FIX=1
-            fi
-
-            # শেষের দিকে যদি Release বিল্ড আটকে থাকে, তবে Debug AAB ফলব্যাক
-            if [ $APPLIED_FIX -eq 0 ] && [ "$TASK" != "bundleDebug assembleDebug" ]; then
-              echo ">> [AUTO-FIX] Release build failed, switching to bundleDebug fallback..."
-              TASK="bundleDebug assembleDebug"
-              APPLIED_FIX=1
-            fi
-
-            # কোনো নির্দিষ্ট ফিক্স না পেলে প্রথমবার সব সেফটি ফিক্স একসাথে প্রয়োগ করা
-            if [ $APPLIED_FIX -eq 0 ] && [ $PNG_FIXED -eq 0 ]; then
-              fix_pngs
-              fix_props
-              APPLIED_FIX=1
-            fi
-
-            if [ $APPLIED_FIX -eq 0 ]; then
-              echo ">> [STOP] No more automatic fixes available."
-              break
-            fi
+          sudo apt-get update -qq && sudo apt-get install -y -qq imagemagick file
+          find "${{ steps.locate.outputs.project_dir }}" -type f -iname "*.png" | while read -r img; do
+            if ! file "$img" | grep -qi "PNG image data"; then convert "$img" "PNG32:${img}.tmp" && mv "${img}.tmp" "$img" || true; fi
           done
 
-          echo "========== LAST 60 LINES OF BUILD LOG =========="
-          tail -n 60 build.log
+      - name: Apply Smart Gradle Properties
+        run: |
+          PROPS="${{ steps.locate.outputs.project_dir }}/gradle.properties"
+          touch "$PROPS"
+          grep -q "android.useAndroidX" "$PROPS" || echo "android.useAndroidX=true" >> "$PROPS"
+          grep -q "android.enableJetifier" "$PROPS" || echo "android.enableJetifier=true" >> "$PROPS"
+          grep -q "org.gradle.jvmargs" "$PROPS" || echo "org.gradle.jvmargs=-Xmx4096m" >> "$PROPS"
 
-          if [ $BUILD_SUCCESS -ne 1 ]; then
-            echo "FINAL BUILD FAILED AFTER AUTO-FIX ATTEMPTS!"
-            exit 1
-          fi
+      - name: Build App
+        run: |
+          cd "${{ steps.locate.outputs.project_dir }}"
+          chmod +x gradlew || true
+          ./gradlew bundleDebug assembleDebug --no-daemon -x lint
 
       - name: Upload Artifacts
         uses: actions/upload-artifact@v4
